@@ -16,11 +16,11 @@ DualTB9051FTGMotorShield motor;
 //=====================================================================
 
 // ---------- PART 1: forward run ----------
-float targetDistance = 8.25 - 0.50;  // meters forward
-float targetTime     = 14;  // seconds (the clock starts at the first encoder tick)
+float targetDistance = 10.5 - 0.10 - 0.50 + 0.05;  // meters forward
+float targetTime     = 10;  // seconds (the clock starts at the first encoder tick)
 
-float accelFrac = 0.05;     // fraction of targetTime spent accelerating
-float decelFrac = 0.83;     // fraction of targetTime spent decelerating
+float accelFrac = 0.1;     // fraction of targetTime spent accelerating
+float decelFrac = 0.80;     // fraction of targetTime spent decelerating
                             // (cruise gets whatever is left: 1 - accelFrac - decelFrac)
 
 float coastCoeff = 0;       // coast compensation. The motor is cut when the car is closer to the target
@@ -36,15 +36,20 @@ float boostTime  = 0.5;     // this speed needs (see pwmPerMps) for boostTime se
 float pauseTime = 0.05;      // seconds the motor is off between the two parts
 
 // ---------- PART 2: backward run ----------
-float targetDistance2 = 1-0.50;  // meters BACKWARD, measured from where Part 1 stops
-float targetTime2     = 1;  // seconds (the clock starts at the first encoder tick)
+float targetDistance2 = 2.25-0.10-0.50-0.05;  // meters BACKWARD, measured from where Part 1 stops
+float targetTime2     = 2.5;  // seconds (the clock starts at the first encoder tick)
 
-float maxSpeed2 = 0.40;      // m/s. TOP SPEED allowed for the backward run. If the distance and time above
+float maxSpeed2 = 0.25;      // m/s. TOP SPEED allowed for the backward run. If the distance and time above
                             // need a higher speed, the run is slowed down to this and takes longer than
                             // targetTime2 (the setup printout says by how much). 0 = no limit.
 
+float minSpeed2 = 0.25;     // m/s. MINIMUM SPEED for the backward run. Once the boost is over the car is never
+                            // asked to go slower than this, so the slow end of the trapezoid becomes a steady
+                            // creep at minSpeed2 until the target distance is reached, instead of dying away
+                            // toward 0 and stalling. 0 = no minimum. Must not be above maxSpeed2.
+
 float accelFrac2 = 0.05;    // same idea as Part 1, but for the backward trapezoid
-float decelFrac2 = 0.830;
+float decelFrac2 = 0.90;
 
 float coastCoeff2 = 0;      // same idea as Part 1 (a positive number even though the car is backing up)
 
@@ -58,7 +63,7 @@ float circumference = PI * diameter;  // wheel circumference in meters
 
 // Controller gain
 float Kp = 10;      // PWM added per (m/s) of velocity error, applied every control period
-float minPWM = 0;    // floor that keeps the car rolling until it reaches the target.
+float minPWM = 30;    // floor that keeps the car rolling until it reaches the target.
                       // In the test log the car stalled once PWM sagged to about 50.
 float maxPWM = 400;   // output cap (library accepts -400 to 400)
 float PWM = 0;        // current motor command MAGNITUDE (always >= 0). The sign for
@@ -82,11 +87,13 @@ float ticksPerMeter;
 float setPoint;                  // target of the current part in ticks (+ forward, - backward)
 float curCoastCoeff = 0;         // coastCoeff of the part that is running now
 float curMaxSpeed = 0;           // maxSpeed of the part that is running now (0 = none)
+float curMinSpeed = 0;           // minSpeed of the part that is running now (0 = none)
 float tAccel, tCruise, tDecel;   // phase durations (s)
 float vMax;                      // m/s (peak speed of the trapezoid)
 float runTime;                   // how long the current part will take (s)
 float reqTime;                   // the time that was asked for (s)
 bool  speedLimited = false;      // true if maxSpeed made the run longer than requested
+bool  speedFloored = false;      // true if minSpeed alone sets the pace (the run is shorter than requested)
 float aAccel, aDecel;            // m/s^2 (for reference / printing)
 int   dir = 1;                   // +1 = driving forward, -1 = driving backward
 
@@ -120,7 +127,7 @@ int   r1Dir;
 // Loads the trapezoid for one part of the run.
 // direction: +1 = forward, -1 = backward
 //=====================================================================
-void loadProfile(float distance, float time, float aFrac, float dFrac, float coastK, float maxSpeed, int direction) {
+void loadProfile(float distance, float time, float aFrac, float dFrac, float coastK, float maxSpeed, float minSpeed, int direction) {
   dir = direction;
 
   // Target in encoder ticks. Backward parts get a NEGATIVE target.
@@ -129,6 +136,7 @@ void loadProfile(float distance, float time, float aFrac, float dFrac, float coa
   // Coast compensation coefficient for this part
   curCoastCoeff = coastK;
   curMaxSpeed = maxSpeed;
+  curMinSpeed = minSpeed;
 
   // Area of the trapezoid = distance:
   //   D = 0.5*Vmax*tAccel + Vmax*tCruise + 0.5*Vmax*tDecel = Vmax * T * (1 - (accelFrac + decelFrac)/2)
@@ -136,15 +144,38 @@ void loadProfile(float distance, float time, float aFrac, float dFrac, float coa
   // (Vmax, aAccel and aDecel are speeds/accelerations in the direction of travel,
   //  so they are positive for both parts. "dir" supplies the sign.)
   float shape = 1.0 - 0.5 * (aFrac + dFrac);
+  float apd   = aFrac + dFrac;
   reqTime = time;
   vMax = distance / (time * shape);
 
+  // MIN SPEED: the car is never asked to go slower than minSpeed, so the slow ends of the trapezoid
+  // (where it would drop below minSpeed) become a creep at minSpeed. That covers a little extra
+  // distance, so the peak speed is solved to still cover the distance in the requested time:
+  //   D = Vmax*T*shape + 0.5*Vmin^2*T*(accelFrac + decelFrac)/Vmax
+  //   -> (T*shape)*Vmax^2 - D*Vmax + 0.5*Vmin^2*T*(accelFrac + decelFrac) = 0
+  speedFloored = false;
+  if (minSpeed > 0) {
+    float disc = distance * distance - 2.0 * time * time * shape * minSpeed * minSpeed * apd;
+    float vSolved = (disc >= 0) ? (distance + sqrt(disc)) / (2.0 * time * shape) : 0;
+    if (vSolved > minSpeed) {
+      vMax = vSolved;
+    }
+    else {
+      // The minimum speed alone already covers the distance faster than requested:
+      // creep at minSpeed the whole way.
+      vMax = minSpeed;
+      time = distance / minSpeed;
+      speedFloored = true;
+    }
+  }
+
   // MAX SPEED: if the requested time needs more than maxSpeed, run at maxSpeed instead and
-  // stretch the time so the same trapezoid shape still covers the whole distance.
+  // stretch the time so the same trapezoid shape (and the minimum-speed creep) still covers
+  // the whole distance.
   speedLimited = false;
   if (maxSpeed > 0 && vMax > maxSpeed * 1.001) {   // 0.1% margin so rounding can't trigger the limit
     vMax = maxSpeed;
-    time = distance / (vMax * shape);
+    time = distance / (vMax * shape + 0.5 * minSpeed * minSpeed * apd / vMax);
     speedLimited = true;
   }
   runTime = time;
@@ -201,6 +232,10 @@ void printProfile(const char* label) {
     Serial.print("  LIMITED by max speed: "); Serial.print(reqTime);
     Serial.println(" s was requested, so the run takes longer");
   }
+  if (speedFloored) {
+    Serial.print("  MIN SPEED sets the pace: "); Serial.print(reqTime);
+    Serial.println(" s was requested, but the minimum speed makes the run take the Run time above");
+  }
   Serial.print("  Target ticks: ");  Serial.println(setPoint);
   Serial.print("  coastCoeff (ticks per (m/s)^2): "); Serial.println(curCoastCoeff);
 }
@@ -253,12 +288,17 @@ void setup() {
     while (true);
   }
 
+  if (minSpeed2 > 0 && maxSpeed2 > 0 && minSpeed2 > maxSpeed2) {
+    Serial.println("Part 2: minSpeed2 must not be above maxSpeed2");
+    while (true);
+  }
+
   ticksPerMeter = CPR / circumference;
 
-  loadProfile(targetDistance, targetTime, accelFrac, decelFrac, coastCoeff, 0, +1);
+  loadProfile(targetDistance, targetTime, accelFrac, decelFrac, coastCoeff, 0, 0, +1);
   printProfile("PART 1 (forward)");
 
-  loadProfile(targetDistance2, targetTime2, accelFrac2, decelFrac2, coastCoeff2, maxSpeed2, -1);
+  loadProfile(targetDistance2, targetTime2, accelFrac2, decelFrac2, coastCoeff2, maxSpeed2, minSpeed2, -1);
   printProfile("PART 2 (backward)");
 
   Serial.print("Pause (s): "); Serial.println(pauseTime);
@@ -269,7 +309,7 @@ void loop() {
   // Wait for button, then start Part 1
   if (state == WAIT_BUTTON) {
     if (digitalRead(BUTTON_PIN) == LOW) {
-      loadProfile(targetDistance, targetTime, accelFrac, decelFrac, coastCoeff, 0, +1);
+      loadProfile(targetDistance, targetTime, accelFrac, decelFrac, coastCoeff, 0, 0, +1);
       beginPhase("PART 1 (forward)", boostSpeed, boostTime);   // zeroes the count, starts the boost; the clock waits for the first tick
       state = PART1;
     }
@@ -337,7 +377,7 @@ void loop() {
         r1Rest = posi;
       }
       r1Cut = cutPos;  r1Target = setPoint;  r1CutSpeed = cutSpeed;  r1PredCoast = predCoast;  r1Dir = dir;
-      loadProfile(targetDistance2, targetTime2, accelFrac2, decelFrac2, coastCoeff2, maxSpeed2, -1);
+      loadProfile(targetDistance2, targetTime2, accelFrac2, decelFrac2, coastCoeff2, maxSpeed2, minSpeed2, -1);
       beginPhase("PART 2 (backward)", boostSpeed2, boostTime2);  // zeroes the count, starts the boost; the clock waits for the first tick
       state = PART2;
     }
@@ -423,6 +463,9 @@ void loop() {
         vDes = vMax - (vMax * tDec) / tDecel;
         if (vDes < 0) vDes = 0;
       }
+
+      // MIN SPEED: never ask for less than the minimum (0 = no minimum)
+      if (vDes < curMinSpeed) vDes = curMinSpeed;
 
       // P control applied on top of the current PWM: new PWM = old PWM + Kp * error
       float error = vDes - vMeas;
