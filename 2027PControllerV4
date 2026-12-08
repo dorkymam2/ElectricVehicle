@@ -1,0 +1,525 @@
+#include <DualTB9051FTGMotorShield.h>
+#include <util/atomic.h> // For the ATOMIC_BLOCK macro
+
+#define ENCB 3        // WHITE
+#define ENCA 5
+#define BUTTON_PIN 2
+
+volatile long posi = 0;                   // encoder ticks: counts UP going forward, DOWN going backward
+volatile bool tickSeen = false;           // set by the interrupt on the first encoder tick of each part
+volatile unsigned long tickStartMs = 0;   // millis() at that first tick = the start of the part clock
+
+DualTB9051FTGMotorShield motor;
+
+//=====================================================================
+// 1. INPUTS / GIVEN VALUES
+//=====================================================================
+
+// ---------- PART 1: forward run ----------
+float targetDistance = 7.5 - 0.10 - 0.50 + 0.05 ;  // meters forward
+float targetTime     = 10;  // seconds (the clock starts at the first encoder tick)
+
+float accelFrac = 0.1;     // fraction of targetTime spent accelerating
+float decelFrac = 0.80;     // fraction of targetTime spent decelerating
+                            // (cruise gets whatever is left: 1 - accelFrac - decelFrac)
+
+float coastCoeff = 0;       // coast compensation. The motor is cut when the car is closer to the target
+                            // than its predicted coast:  coast (ticks) = coastCoeff * speed^2,
+                            // with speed in m/s measured just before the cut. 0 = no compensation.
+                            // Calibrate it from the "coastCoeff =" value printed after a run.
+
+float boostSpeed = 1.0;     // m/s. START BOOST: as soon as the run starts, the motor is driven at the PWM that
+float boostTime  = 0.5;     // this speed needs (see pwmPerMps) for boostTime seconds, to get the car rolling
+                            // without the slow ramp-up. Then the P controller takes over. 0 time = no boost.
+
+// MINIMUM SPEED for the forward run depends on how far the target is.
+//   Short runs need a minimum: without one the car runs out of energy and stops short of the target.
+//   Long runs need NONE: a minimum makes the car arrive too fast and roll past the target on its inertia.
+// It is a speed (m/s), not a PWM, so the battery voltage does not change it: the controller
+// adjusts the PWM as needed to hold that speed.
+float minSpeedDistance = 9.0 - 0.10 - 0.50 + 0.05;   // m. Targets SHORTER than this use minSpeedShort. This long or longer use minSpeedLong.
+float minSpeedShort    = 0.33;  // m/s, for targetDistance < minSpeedDistance (0.33 m/s is about 30 PWM at 90 PWM per m/s)
+float minSpeedLong     = 0;     // m/s, for targetDistance >= minSpeedDistance (0 = no minimum)
+
+// ---------- PAUSE between Part 1 and Part 2 ----------
+float pauseTime = 0.5;      // seconds the motor is off between the two parts
+
+// ---------- PART 2: backward run ----------
+float targetDistance2 = 2.5-0.10-0.50+0.05;  // meters BACKWARD, measured from where Part 1 stops
+float targetTime2     = 2.5;  // seconds (the clock starts at the first encoder tick)
+
+float maxSpeed2 = 0.20;      // m/s. TOP SPEED allowed for the backward run. If the distance and time above
+                            // need a higher speed, the run is slowed down to this and takes longer than
+                            // targetTime2 (the setup printout says by how much). 0 = no limit.
+
+float minSpeed2 = 0.20;     // m/s. MINIMUM SPEED for the backward run. Once the boost is over the car is never
+                            // asked to go slower than this, so the slow end of the trapezoid becomes a steady
+                            // creep at minSpeed2 until the target distance is reached, instead of dying away
+                            // toward 0 and stalling. 0 = no minimum. Must not be above maxSpeed2.
+
+float accelFrac2 = 0.05;    // same idea as Part 1, but for the backward trapezoid
+float decelFrac2 = 0.90;
+
+float coastCoeff2 = 0;      // same idea as Part 1 (a positive number even though the car is backing up)
+
+float boostSpeed2 = 1.0;    // m/s, start boost for the backward run (held to maxSpeed2 if that limit is set)
+float boostTime2  = 0.3;    // seconds. 0 = no boost.
+
+// ---------- Hardware ----------
+float CPR      = 211.2 * 0.25;        // counts per wheel revolution (rising edge of one channel only)
+float diameter = 0.073025;            // wheel diameter in meters
+float circumference = PI * diameter;  // wheel circumference in meters
+
+// Controller gain
+float Kp = 10;      // PWM added per (m/s) of velocity error, applied every control period
+float minPWM = 0;    // floor that keeps the car rolling until it reaches the target.
+                      // In the test log the car stalled once PWM sagged to about 50.
+float maxPWM = 400;   // output cap (library accepts -400 to 400)
+float PWM = 0;        // current motor command MAGNITUDE (always >= 0). The sign for
+                      // forward/backward is applied with "dir" when it is sent to the motor.
+
+// Launch: the clock does not run until the car moves, so the controller has nothing to
+// work with yet. Until the first encoder tick the motor is driven at minPWM and then ramped
+// up by launchStep every control period until the car breaks away.
+float launchStep = 5;                 // PWM added per control period while waiting for the first tick
+
+float pwmPerMps = 90;                 // rough PWM needed per m/s of speed. It ONLY turns the boost speed into a PWM
+                                      // (boost PWM = boostSpeed * pwmPerMps). From an earlier log: ~81 PWM held 0.9 m/s.
+
+const unsigned long LOOP_MS = 100;    // control period. One tick is ~4.3 mm, so a shorter
+                                      // period makes the velocity measurement very noisy.
+
+//=====================================================================
+// Values calculated for whichever part is currently running
+//=====================================================================
+float ticksPerMeter;
+float setPoint;                  // target of the current part in ticks (+ forward, - backward)
+float curCoastCoeff = 0;         // coastCoeff of the part that is running now
+float curMaxSpeed = 0;           // maxSpeed of the part that is running now (0 = none)
+float curMinSpeed = 0;           // minSpeed of the part that is running now (0 = none)
+float minSpeed1 = 0;             // Part 1's minimum speed (m/s), picked from the target distance in setup()
+float tAccel, tCruise, tDecel;   // phase durations (s)
+float vMax;                      // m/s (peak speed of the trapezoid)
+float runTime;                   // how long the current part will take (s)
+float reqTime;                   // the time that was asked for (s)
+bool  speedLimited = false;      // true if maxSpeed made the run longer than requested
+bool  speedFloored = false;      // true if minSpeed alone sets the pace (the run is shorter than requested)
+float aAccel, aDecel;            // m/s^2 (for reference / printing)
+int   dir = 1;                   // +1 = driving forward, -1 = driving backward
+
+// Run-time state
+enum RunState { WAIT_BUTTON, PART1, PAUSE, PART2, DONE };
+RunState state = WAIT_BUTTON;
+
+unsigned long pauseStartMs;   // when the pause between the parts began
+unsigned long lastLoopMs;
+long lastPos = 0;
+bool motorCut = false;        // true once the target distance is reached and the motor has been shut off
+unsigned long cutMs;          // when that happened (the pause is timed from here)
+bool restPrinted = false;     // the "at rest" report for Part 2 has been printed
+float lastSpeed = 0;          // speed (m/s, always >= 0) from the latest control period; feeds the coast prediction
+long  cutPos;                 // encoder count at the moment the motor was cut
+float cutSpeed;               // lastSpeed at that moment (m/s)
+float predCoast;              // coast (ticks) the model predicted at that moment
+
+// Start boost state
+float boostPWM = 0;               // PWM used during the boost
+float boostCmdSpeed = 0;          // boost speed (m/s), shown as vDes in the log
+unsigned long boostUntilMs = 0;   // the boost lasts until millis() reaches this
+
+// Part 1's "at rest" report is saved at the end of the pause and printed after Part 2 finishes, so the
+// printing (it blocks the processor for ~0.2 s) can never delay the start of the backward run.
+long  r1Rest, r1Cut;
+float r1Target, r1CutSpeed, r1PredCoast;
+int   r1Dir;
+
+//=====================================================================
+// Loads the trapezoid for one part of the run.
+// direction: +1 = forward, -1 = backward
+//=====================================================================
+void loadProfile(float distance, float time, float aFrac, float dFrac, float coastK, float maxSpeed, float minSpeed, int direction) {
+  dir = direction;
+
+  // Target in encoder ticks. Backward parts get a NEGATIVE target.
+  setPoint = direction * distance * ticksPerMeter;
+
+  // Coast compensation coefficient for this part
+  curCoastCoeff = coastK;
+  curMaxSpeed = maxSpeed;
+  curMinSpeed = minSpeed;
+
+  // Area of the trapezoid = distance:
+  //   D = 0.5*Vmax*tAccel + Vmax*tCruise + 0.5*Vmax*tDecel = Vmax * T * (1 - (accelFrac + decelFrac)/2)
+  //   -> Vmax = 2D / (T * (2 - accelFrac - decelFrac))
+  // (Vmax, aAccel and aDecel are speeds/accelerations in the direction of travel,
+  //  so they are positive for both parts. "dir" supplies the sign.)
+  float shape = 1.0 - 0.5 * (aFrac + dFrac);
+  float apd   = aFrac + dFrac;
+  reqTime = time;
+  vMax = distance / (time * shape);
+
+  // MIN SPEED: the car is never asked to go slower than minSpeed, so the slow ends of the trapezoid
+  // (where it would drop below minSpeed) become a creep at minSpeed. That covers a little extra
+  // distance, so the peak speed is solved to still cover the distance in the requested time:
+  //   D = Vmax*T*shape + 0.5*Vmin^2*T*(accelFrac + decelFrac)/Vmax
+  //   -> (T*shape)*Vmax^2 - D*Vmax + 0.5*Vmin^2*T*(accelFrac + decelFrac) = 0
+  speedFloored = false;
+  if (minSpeed > 0) {
+    float disc = distance * distance - 2.0 * time * time * shape * minSpeed * minSpeed * apd;
+    float vSolved = (disc >= 0) ? (distance + sqrt(disc)) / (2.0 * time * shape) : 0;
+    if (vSolved > minSpeed) {
+      vMax = vSolved;
+    }
+    else {
+      // The minimum speed alone already covers the distance faster than requested:
+      // creep at minSpeed the whole way.
+      vMax = minSpeed;
+      time = distance / minSpeed;
+      speedFloored = true;
+    }
+  }
+
+  // MAX SPEED: if the requested time needs more than maxSpeed, run at maxSpeed instead and
+  // stretch the time so the same trapezoid shape (and the minimum-speed creep) still covers
+  // the whole distance.
+  speedLimited = false;
+  if (maxSpeed > 0 && vMax > maxSpeed * 1.001) {   // 0.1% margin so rounding can't trigger the limit
+    vMax = maxSpeed;
+    time = distance / (vMax * shape + 0.5 * minSpeed * minSpeed * apd / vMax);
+    speedLimited = true;
+  }
+  runTime = time;
+
+  tAccel  = aFrac * time;
+  tDecel  = dFrac * time;
+  tCruise = time - tAccel - tDecel;
+  aAccel = vMax / tAccel;
+  aDecel = vMax / tDecel;
+}
+
+//=====================================================================
+// Gets a part ready: prints its label and log header, zeroes the encoder
+// count, and re-arms the "first tick" detector. The part clock does NOT
+// start here. It starts when the interrupt sees the first encoder tick.
+//=====================================================================
+void beginPhase(const char* label, float bSpeed, float bTime) {
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    posi = 0;
+    tickSeen = false;
+  }
+  lastPos = 0;
+  PWM = 0;
+  motorCut = false;
+  lastSpeed = 0;
+
+  // START BOOST: drive the motor hard right now instead of waiting for the next control period
+  // and ramping up from zero. The boost never goes above the part's max speed, if one is set.
+  if (curMaxSpeed > 0 && bSpeed > curMaxSpeed) bSpeed = curMaxSpeed;
+  boostCmdSpeed = bSpeed;
+  boostPWM = bSpeed * pwmPerMps;
+  if (boostPWM > maxPWM) boostPWM = maxPWM;
+  boostUntilMs = millis();                          // already over = no boost
+  if (bSpeed > 0 && bTime > 0) {
+    boostUntilMs = millis() + (unsigned long)(bTime * 1000.0);
+    PWM = boostPWM;
+    motor.setM1Speed(dir * PWM);                    // dir is already set for this part by loadProfile()
+  }
+
+  lastLoopMs = millis();
+
+  // Printed AFTER the motor has been started so the printing can't delay the launch
+  Serial.println(label);
+  Serial.println("t,vDes,vMeas,PWM,ticks");
+}
+
+void printProfile(const char* label) {
+  Serial.println(label);
+  Serial.print("  Vmax (m/s): ");    Serial.println(vMax);
+  Serial.print("  Accel (m/s^2): "); Serial.println(aAccel);
+  Serial.print("  Decel (m/s^2): "); Serial.println(aDecel);
+  Serial.print("  Run time (s): ");  Serial.println(runTime);
+  if (speedLimited) {
+    Serial.print("  LIMITED by max speed: "); Serial.print(reqTime);
+    Serial.println(" s was requested, so the run takes longer");
+  }
+  if (speedFloored) {
+    Serial.print("  MIN SPEED sets the pace: "); Serial.print(reqTime);
+    Serial.println(" s was requested, but the minimum speed makes the run take the Run time above");
+  }
+  Serial.print("  Target ticks: ");  Serial.println(setPoint);
+  Serial.print("  coastCoeff (ticks per (m/s)^2): "); Serial.println(curCoastCoeff);
+}
+
+//=====================================================================
+// Reports where the car actually came to rest, compared with the target.
+// Call it once the car has stopped rolling. "past target" is positive if the
+// car rolled beyond the target, negative if it stopped short.
+//=====================================================================
+void printRest(const char* label, long restPos, long cutAt, float target, float cutSpd, float predC, int d) {
+  float past = (restPos - target) * d;       // ticks past the target, in the direction of travel
+  Serial.print(label);
+  Serial.print(" at rest: ");   Serial.print(restPos);
+  Serial.print(" ticks, target "); Serial.print(target);
+  Serial.print(", past target by "); Serial.print(past);
+  Serial.print(" ticks ("); Serial.print(past / ticksPerMeter * 100.0);
+  Serial.println(" cm)");
+
+  // How far it really rolled after the cut, and the coastCoeff that would have predicted it
+  float actualCoast = (restPos - cutAt) * d;
+  Serial.print("  cut at "); Serial.print(cutAt);
+  Serial.print(" ticks going "); Serial.print(cutSpd); Serial.print(" m/s, predicted coast ");
+  Serial.print(predC); Serial.print(" ticks, actual coast "); Serial.print(actualCoast);
+  Serial.println(" ticks");
+  if (cutSpd > 0.05) {
+    Serial.print("  coastCoeff = "); Serial.println(actualCoast / (cutSpd * cutSpd));
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+  pinMode(ENCB, INPUT);
+  pinMode(ENCA, INPUT);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  attachInterrupt(digitalPinToInterrupt(ENCB), readEncoder, RISING);
+
+  motor.init();
+  motor.enableDrivers();
+
+  //===================================================================
+  // 2. CALCULATE PROFILE VALUES (printed here so you can check them)
+  //===================================================================
+  if (accelFrac + decelFrac >= 1.0) {
+    Serial.println("Part 1: accelFrac + decelFrac must be < 1 (need some cruise time)");
+    while (true);
+  }
+  if (accelFrac2 + decelFrac2 >= 1.0) {
+    Serial.println("Part 2: accelFrac2 + decelFrac2 must be < 1 (need some cruise time)");
+    while (true);
+  }
+
+  if (minSpeed2 > 0 && maxSpeed2 > 0 && minSpeed2 > maxSpeed2) {
+    Serial.println("Part 2: minSpeed2 must not be above maxSpeed2");
+    while (true);
+  }
+
+  ticksPerMeter = CPR / circumference;
+
+  // Part 1's minimum speed depends on the target distance (see the inputs at the top)
+  minSpeed1 = (targetDistance < minSpeedDistance) ? minSpeedShort : minSpeedLong;
+
+  loadProfile(targetDistance, targetTime, accelFrac, decelFrac, coastCoeff, 0, minSpeed1, +1);
+  printProfile("PART 1 (forward)");
+  Serial.print("  Minimum speed (m/s): "); Serial.print(minSpeed1);
+  Serial.print("  (target is "); Serial.print(targetDistance);
+  Serial.println((targetDistance < minSpeedDistance) ? " m: shorter than the cutoff)" : " m: at or beyond the cutoff)");
+
+  loadProfile(targetDistance2, targetTime2, accelFrac2, decelFrac2, coastCoeff2, maxSpeed2, minSpeed2, -1);
+  printProfile("PART 2 (backward)");
+
+  Serial.print("Pause (s): "); Serial.println(pauseTime);
+}
+
+//*************CONTROL LOOP*************//
+void loop() {
+  // Wait for button, then start Part 1
+  if (state == WAIT_BUTTON) {
+    if (digitalRead(BUTTON_PIN) == LOW) {
+      loadProfile(targetDistance, targetTime, accelFrac, decelFrac, coastCoeff, 0, minSpeed1, +1);
+      beginPhase("PART 1 (forward)", boostSpeed, boostTime);   // zeroes the count, starts the boost; the clock waits for the first tick
+      state = PART1;
+    }
+    return;
+  }
+
+  if (state == DONE) {
+    motor.setM1Speed(0);
+    if (!restPrinted && millis() - cutMs > 2000) {   // give the car 2 s to stop rolling
+      long restNow;
+      ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+        restNow = posi;
+      }
+      printRest("PART 1", r1Rest, r1Cut, r1Target, r1CutSpeed, r1PredCoast, r1Dir);
+      printRest("PART 2", restNow, cutPos, setPoint, cutSpeed, predCoast, dir);
+      restPrinted = true;
+    }
+    return;
+  }
+
+  //===================================================================
+  // FAST STOP CHECK: runs on EVERY pass through loop(), not just every LOOP_MS.
+  // At cruise speed the car moves a tick every few milliseconds, so checking only
+  // once per 100 ms control period let it run 10+ ticks past the target.
+  // The moment the target is reached the motor is cut. The 100 ms block below
+  // then sees motorCut and moves the run on to the pause / finish.
+  //===================================================================
+  if ((state == PART1 || state == PART2) && !motorCut) {
+    long posNow;
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+      posNow = posi;
+    }
+    // Predicted coast (ticks) at the current speed: the car rolls about this far after the motor is cut
+    float coast = curCoastCoeff * lastSpeed * lastSpeed;
+
+    // Cut the motor when (distance traveled so far) + (predicted coast) reaches the target.
+    // dir * posNow is the distance traveled in the direction of travel, in ticks.
+    bool hit = (dir * posNow) >= (dir * setPoint - coast);
+    if (hit) {
+      motor.setM1Speed(0);
+      PWM = 0;
+      motorCut = true;
+      cutMs = millis();
+      cutPos = posNow;          // saved for the "at rest" report
+      cutSpeed = lastSpeed;
+      predCoast = coast;
+    }
+  }
+
+  // Run the controller on a fixed period so velocity is measured over a clean window
+  unsigned long nowMs = millis();
+  if (nowMs - lastLoopMs < LOOP_MS) return;
+  float dt = (nowMs - lastLoopMs) / 1000.0;
+  lastLoopMs = nowMs;
+
+  //===================================================================
+  // PAUSE between the two parts: motor off, nothing logged
+  //===================================================================
+  if (state == PAUSE) {
+    PWM = 0;
+    motor.setM1Speed(0);
+    if ((nowMs - pauseStartMs) / 1000.0 >= pauseTime) {
+      // Save where Part 1 came to rest (still Part 1's numbers). It is printed after Part 2 ends.
+      ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+        r1Rest = posi;
+      }
+      r1Cut = cutPos;  r1Target = setPoint;  r1CutSpeed = cutSpeed;  r1PredCoast = predCoast;  r1Dir = dir;
+      loadProfile(targetDistance2, targetTime2, accelFrac2, decelFrac2, coastCoeff2, maxSpeed2, minSpeed2, -1);
+      beginPhase("PART 2 (backward)", boostSpeed2, boostTime2);  // zeroes the count, starts the boost; the clock waits for the first tick
+      state = PART2;
+    }
+    return;
+  }
+
+  // Read position and the first-tick info in an atomic block to avoid a misread if the
+  // interrupt fires mid-read
+  long pos;
+  bool seen;
+  unsigned long tickMs;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    pos    = posi;
+    seen   = tickSeen;
+    tickMs = tickStartMs;
+  }
+
+  // Measured velocity (m/s) over the last period, positive when moving the way we WANT to go.
+  // Multiplying by dir flips the sign for the backward part so the controller always
+  // works with a positive speed.
+  float vMeas = (((pos - lastPos) * dir) / ticksPerMeter) / dt;
+  lastPos = pos;
+  lastSpeed = (vMeas > 0) ? vMeas : 0;   // used by the fast stop check to predict the coast
+
+  // Part clock: seconds since the FIRST ENCODER TICK of this part (0 until the car moves).
+  // The interrupt timestamps that tick, so the start is accurate to the millisecond even
+  // though the controller only runs every LOOP_MS.
+  float tPhase = 0;
+  if (seen) {
+    long ms = (long)(nowMs - tickMs);
+    if (ms < 0) ms = 0;               // the tick landed just after nowMs was read
+    tPhase = ms / 1000.0;
+  }
+
+  float vDes = 0;
+
+  //===================================================================
+  // 3. MOTION PHASES (PART1 or PART2)
+  //===================================================================
+  // START BOOST window: from the start of the part until boostUntilMs (signed math handles the millis() rollover)
+  bool boosting = !motorCut && ((long)(boostUntilMs - nowMs) > 0);
+
+  if (boosting) {
+    // BOOST: hold the boost PWM. The P controller takes over when the window ends.
+    PWM = boostPWM;
+    vDes = boostCmdSpeed;     // shown in the log so you can see the boost
+  }
+  else if (!seen) {
+    // LAUNCH: the car has not moved yet, so the clock is not running.
+    // Start at minPWM and ramp until the first encoder tick shows it has broken away.
+    PWM = (PWM < minPWM) ? minPWM : PWM + launchStep;
+    if (PWM > maxPWM) PWM = maxPWM;
+  }
+  else {
+    // Stop condition, with the trapezoid nested under it.
+    // The distance itself is checked on every pass of loop() (FAST STOP CHECK above),
+    // which sets motorCut. This block just moves the run on to the next stage.
+    bool reached = motorCut;
+
+    if (reached) {
+      PWM = 0;               // reached the target distance: motor off
+      if (state == PART1) {
+        state = PAUSE;       // go to the pause between the two parts
+        pauseStartMs = cutMs;   // the pause is timed from the moment the motor was cut
+      }
+      else {
+        state = DONE;        // Part 2 finished
+      }
+    }
+    else {
+      if (tPhase < tAccel) {
+        // ACCELERATION: v(t) = (Vmax * t) / (accelFrac * time)
+        vDes = (vMax * tPhase) / tAccel;
+      }
+      else if (tPhase < tAccel + tCruise) {
+        // CRUISE: hold Vmax
+        vDes = vMax;
+      }
+      else {
+        // DECELERATION: v(t) = Vmax - (Vmax * t) / (decelFrac * time)
+        // where t here is time elapsed since the deceleration phase began
+        float tDec = tPhase - tAccel - tCruise;
+        vDes = vMax - (vMax * tDec) / tDecel;
+        if (vDes < 0) vDes = 0;
+      }
+
+      // MIN SPEED: never ask for less than the minimum (0 = no minimum)
+      if (vDes < curMinSpeed) vDes = curMinSpeed;
+
+      // P control applied on top of the current PWM: new PWM = old PWM + Kp * error
+      float error = vDes - vMeas;
+      PWM = PWM + Kp * error;
+      if (PWM < minPWM) PWM = minPWM;   // never sag into the stall zone before the target distance
+      if (PWM > maxPWM) PWM = maxPWM;   // clamping the stored value also prevents windup
+    }
+  }
+
+  // dir makes the command negative for the backward part
+  motor.setM1Speed(dir * PWM);
+
+  // Log (comma separated so it can be pasted into a spreadsheet).
+  // t is the part clock, so it reads 0 until the car moves and restarts at 0 for Part 2.
+  // vDes, vMeas and PWM are logged with their sign, so Part 2 plots as a trapezoid below zero.
+  Serial.print(tPhase);       Serial.print(",");
+  Serial.print(dir * vDes);   Serial.print(",");
+  Serial.print(dir * vMeas);  Serial.print(",");
+  Serial.print(dir * PWM);    Serial.print(",");
+  Serial.println(pos);
+}
+
+void readEncoder() {
+  // NOTE: no Serial printing in here, it is far too slow for an interrupt.
+
+  // The very first tick of a part starts that part's clock.
+  if (!tickSeen) {
+    tickStartMs = millis();
+    tickSeen = true;
+  }
+
+  // Fires on the RISING edge of ENCB, then reads the OTHER channel (ENCA) to get the direction:
+  // posi counts up while the car drives forward and counts down while it backs up.
+  int a = digitalRead(ENCA);   // read the OTHER channel
+  if (a > 0) {
+    posi++;
+  }
+  else {
+    posi--;
+  }
+}
