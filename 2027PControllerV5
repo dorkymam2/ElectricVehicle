@@ -16,7 +16,7 @@ DualTB9051FTGMotorShield motor;
 //=====================================================================
 
 // ---------- PART 1: forward run ----------
-float targetDistance = 7.5 - 0.10 - 0.50 + 0.05 ;  // meters forward
+float targetDistance = 9.5 - 0.10 - 0.50 + 0.05 +0.05;  // meters forward
 float targetTime     = 10;  // seconds (the clock starts at the first encoder tick)
 
 float accelFrac = 0.1;     // fraction of targetTime spent accelerating
@@ -42,17 +42,17 @@ float minSpeedShort    = 0.33;  // m/s, for targetDistance < minSpeedDistance (0
 float minSpeedLong     = 0;     // m/s, for targetDistance >= minSpeedDistance (0 = no minimum)
 
 // ---------- PAUSE between Part 1 and Part 2 ----------
-float pauseTime = 0.5;      // seconds the motor is off between the two parts
+float pauseTime = 0.25;      // seconds the motor is off between the two parts
 
 // ---------- PART 2: backward run ----------
-float targetDistance2 = 2.5-0.10-0.50+0.05;  // meters BACKWARD, measured from where Part 1 stops
+float targetDistance2 = 1.5 - 0.10-0.50+0.05;  // meters BACKWARD, measured from where Part 1 stops
 float targetTime2     = 2.5;  // seconds (the clock starts at the first encoder tick)
 
-float maxSpeed2 = 0.25;      // m/s. TOP SPEED allowed for the backward run. If the distance and time above
+float maxSpeed2 = 0.2;      // m/s. TOP SPEED allowed for the backward run. If the distance and time above
                             // need a higher speed, the run is slowed down to this and takes longer than
                             // targetTime2 (the setup printout says by how much). 0 = no limit.
 
-float minSpeed2 = 0.25;     // m/s. MINIMUM SPEED for the backward run. Once the boost is over the car is never
+float minSpeed2 = 0.2;     // m/s. MINIMUM SPEED for the backward run. Once the boost is over the car is never
                             // asked to go slower than this, so the slow end of the trapezoid becomes a steady
                             // creep at minSpeed2 until the target distance is reached, instead of dying away
                             // toward 0 and stalling. 0 = no minimum. Must not be above maxSpeed2.
@@ -291,18 +291,85 @@ void setup() {
   //===================================================================
   // 2. CALCULATE PROFILE VALUES (printed here so you can check them)
   //===================================================================
-  if (targetDistance > 9 - 0.10 - 0.50 + 0.05) {
-    minPWM = 25;
-  }
-  else if (targetDistance > 8 - 0.10 - 0.50 + 0.05){
-    minPWM = 35;
-  }
-  else if (targetDistance > 7 - 0.10 - 0.50 + 0.0){
-    minPWM = 45;
-  }
-  else {
-    minPWM = 55; 
-  }
+  
+if (targetDistance <= 6.00 - 0.10 - 0.50 + 0.05) {
+  minPWM = 55;
+}
+else if (targetDistance <= 6.25 - 0.10 - 0.50 + 0.05) {
+  minPWM = 53.33;
+}
+else if (targetDistance <= 6.50 - 0.10 - 0.50 + 0.05) {
+  minPWM = 51.67;
+}
+else if (targetDistance <= 6.75 - 0.10 - 0.50 + 0.05) {
+  minPWM = 50;
+}
+else if (targetDistance <= 7.00 - 0.10 - 0.50 + 0.05) {
+  minPWM = 48.33;
+}
+else if (targetDistance <= 7.25 - 0.10 - 0.50 + 0.05) {
+  minPWM = 46.67;
+}
+else if (targetDistance <= 7.50 - 0.10 - 0.50 + 0.05) {
+  minPWM = 45;
+}
+else if (targetDistance <= 7.75 - 0.10 - 0.50 + 0.05) {
+  minPWM = 43.33;
+}
+else if (targetDistance <= 8.00 - 0.10 - 0.50 + 0.05) {
+  minPWM = 41.67;
+}
+else if (targetDistance <= 8.25 - 0.10 - 0.50 + 0.05) {
+  minPWM = 40;
+}
+else if (targetDistance <= 8.50 - 0.10 - 0.50 + 0.05) {
+  minPWM = 38.33;
+}
+else if (targetDistance <= 8.75 - 0.10 - 0.50 + 0.05) {
+  minPWM = 36.67;
+}
+else if (targetDistance <= 9.00 - 0.10 - 0.50 + 0.05) {
+  minPWM = 35;
+}
+else if (targetDistance <= 9.25 - 0.10 - 0.50 + 0.05) {
+  minPWM = 33.33;
+}
+else if (targetDistance <= 9.50 - 0.10 - 0.50 + 0.05) {
+  minPWM = 31.67;
+}
+else if (targetDistance <= 9.75 - 0.10 - 0.50 + 0.05) {
+  minPWM = 30;
+}
+else if (targetDistance <= 10.00 - 0.10 - 0.50 + 0.05) {
+  minPWM = 28.33;
+}
+else if (targetDistance <= 10.25 - 0.10 - 0.50 + 0.05) {
+  minPWM = 26.67;
+}
+else if (targetDistance <= 10.50 - 0.10 - 0.50 + 0.05) {
+  minPWM = 25;
+}
+else if (targetDistance <= 10.75 - 0.10 - 0.50 + 0.05) {
+  minPWM = 23.33;
+}
+else if (targetDistance <= 11.00 - 0.10 - 0.50 + 0.05) {
+  minPWM = 21.67;
+}
+else if (targetDistance <= 11.25 - 0.10 - 0.50 + 0.05) {
+  minPWM = 20;
+}
+else if (targetDistance <= 11.50 - 0.10 - 0.50 + 0.05) {
+  minPWM = 18.33;
+}
+else if (targetDistance <= 11.75 - 0.10 - 0.50 + 0.05) {
+  minPWM = 16.67;
+}
+else if (targetDistance <= 12.00 - 0.10 - 0.50 + 0.05) {
+  minPWM = 15;
+}
+else {
+  minPWM = 15;
+}
 
   if (accelFrac + decelFrac >= 1.0) {
     Serial.println("Part 1: accelFrac + decelFrac must be < 1 (need some cruise time)");
