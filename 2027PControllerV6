@@ -288,4 +288,6 @@ void loop() {
   float minimumPWM = minimumSpeed * pwmPerMps;
 
   PWM = constrain(PWM, minimumPWM, maxPWM);
+
+  motor.setM1Speed(dir * (int)PWM);
 }
