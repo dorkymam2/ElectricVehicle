@@ -1,0 +1,274 @@
+#include <DualTB9051FTGMotorShield.h>
+#include <util/atomic.h>
+
+#define ENCB 3
+#define ENCA 5
+#define BUTTON_PIN 2
+
+DualTB9051FTGMotorShield motor;
+
+volatile long posi = 0;
+
+// =====================================================
+// INPUTS
+// =====================================================
+
+// Target distances (meters)
+float targetDistance1 = 9.5 - 0.10 - 0.50 + 0.05 + 0.05;
+float targetDistance2 = 1.5 - 0.10 - 0.50 + 0.05;
+
+// Delay after button press (seconds)
+float startDelay = 1.0;
+
+// Forward run speeds (m/s)
+float startSpeed = 0.6;   // First 30%
+float maxSpeed1 = 1.0;    // Maximum speed for entire forward run
+float endSpeed = 0.3;     // Last 30%
+
+// Backward run speed (m/s)
+float backSpeed = 0.2;
+
+// Controller gains
+float Kp = 1.5;           // Position controller: PWM per encoder tick
+float Kv = 20;            // Speed feedback gain
+
+// Motor
+float maxPWM = 400;
+
+// Hardware
+float CPR = 211.2 * 0.25;
+float diameter = 0.073025;
+float circumference = PI * diameter;
+
+const unsigned long LOOP_MS = 100;
+
+// =====================================================
+// VARIABLES
+// =====================================================
+
+float ticksPerMeter;
+long targetTicks;
+
+int dir = 1;
+
+float PWM = 0;
+float speedPWM = 0;
+
+long lastPos = 0;
+
+unsigned long buttonMs;
+unsigned long lastLoopMs;
+
+enum RunState {
+  WAIT_BUTTON,
+  START_DELAY,
+  FORWARD,
+  BACKWARD,
+  DONE
+};
+
+RunState state = WAIT_BUTTON;
+
+// =====================================================
+// ENCODER
+// =====================================================
+
+void readEncoder() {
+  if (digitalRead(ENCA) > 0) {
+    posi++;
+  } else {
+    posi--;
+  }
+}
+
+long readPosition() {
+  long p;
+
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    p = posi;
+  }
+
+  return p;
+}
+
+// =====================================================
+// START RUN
+// =====================================================
+
+void startRun(float distance, int direction) {
+
+  motor.setM1Speed(0);
+
+  dir = direction;
+  targetTicks = (long)(distance * ticksPerMeter + 0.5);
+
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    posi = 0;
+  }
+
+  lastPos = 0;
+  PWM = 0;
+  speedPWM = 0;
+
+  lastLoopMs = millis();
+}
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup() {
+
+  pinMode(ENCB, INPUT);
+  pinMode(ENCA, INPUT);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  attachInterrupt(
+    digitalPinToInterrupt(ENCB),
+    readEncoder,
+    RISING
+  );
+
+  motor.init();
+  motor.enableDrivers();
+  motor.setM1Speed(0);
+
+  ticksPerMeter = CPR / circumference;
+}
+
+// =====================================================
+// MAIN LOOP
+// =====================================================
+
+void loop() {
+
+  unsigned long now = millis();
+
+  // Wait for button
+  if (state == WAIT_BUTTON) {
+
+    if (digitalRead(BUTTON_PIN) == LOW) {
+      buttonMs = now;
+      state = START_DELAY;
+    }
+
+    return;
+  }
+
+  // Delay before movement
+  if (state == START_DELAY) {
+
+    if (now - buttonMs >= (unsigned long)(startDelay * 1000.0)) {
+      startRun(targetDistance1, 1);
+      state = FORWARD;
+    }
+
+    return;
+  }
+
+  if (state == DONE) {
+    motor.setM1Speed(0);
+    return;
+  }
+
+  // =====================================================
+  // POSITION ERROR
+  // =====================================================
+
+  long pos = readPosition();
+  long traveled = dir * pos;
+  long error = targetTicks - traveled;
+
+  // Immediate stop at or past target
+  if (error <= 0) {
+
+    PWM = 0;
+    motor.setM1Speed(0);
+
+    if (state == FORWARD) {
+      startRun(targetDistance2, -1);
+      state = BACKWARD;
+    } else {
+      state = DONE;
+    }
+
+    return;
+  }
+
+  // =====================================================
+  // CONTROL PERIOD
+  // =====================================================
+
+  if (now - lastLoopMs < LOOP_MS) return;
+
+  float dt = (now - lastLoopMs) / 1000.0;
+  lastLoopMs = now;
+
+  // Measured speed in m/s
+  float vMeas =
+    ((pos - lastPos) * dir / ticksPerMeter) / dt;
+
+  lastPos = pos;
+
+  // =====================================================
+  // FORWARD RUN
+  // =====================================================
+
+  if (state == FORWARD) {
+
+    float progress = (float)traveled / targetTicks;
+
+    // FIRST 30%: FIXED SPEED
+    if (progress < 0.30) {
+
+      float speedError = startSpeed - vMeas;
+
+      speedPWM += Kv * speedError;
+      speedPWM = constrain(speedPWM, 0, maxPWM);
+
+      PWM = speedPWM;
+    }
+
+    // MIDDLE 40%: POSITION P CONTROLLER
+    else if (progress < 0.70) {
+
+      float pPWM = Kp * error;
+      pPWM = constrain(pPWM, 0, maxPWM);
+
+      // Maximum speed limiter
+      float speedError = maxSpeed1 - vMeas;
+
+      speedPWM += Kv * speedError;
+      speedPWM = constrain(speedPWM, 0, maxPWM);
+
+      PWM = min(pPWM, speedPWM);
+    }
+
+    // LAST 30%: FIXED SPEED
+    else {
+
+      float speedError = endSpeed - vMeas;
+
+      speedPWM += Kv * speedError;
+      speedPWM = constrain(speedPWM, 0, maxPWM);
+
+      PWM = speedPWM;
+    }
+  }
+
+  // =====================================================
+  // BACKWARD RUN: FIXED SPEED
+  // =====================================================
+
+  else if (state == BACKWARD) {
+
+    float speedError = backSpeed - vMeas;
+
+    speedPWM += Kv * speedError;
+    speedPWM = constrain(speedPWM, 0, maxPWM);
+
+    PWM = speedPWM;
+  }
+
+  motor.setM1Speed(dir * (int)PWM);
+}
