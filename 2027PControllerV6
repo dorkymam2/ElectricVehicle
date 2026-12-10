@@ -14,28 +14,28 @@ volatile long posi = 0;
 // =====================================================
 
 // Target distances (meters)
-float targetDistance1 = 9.5 - 0.10 - 0.50 + 0.05 + 0.05;
-float targetDistance2 = 1.5 - 0.10 - 0.50 + 0.05;
+float targetDistance1 = 8.5 - 0.50 - 0.10 + 0.05+0.05; // > 9.0 put + 0.05; < 9.0 put +0.10
+float targetDistance2 = 2.5  - 0.50 - 0.10 + 0.1;
 
 // Delay after button press (seconds)
 float startDelay = 1.0;
 
 // Forward run phase fractions (must add up to 1.0)
 float startFrac = 0.30;    // First 30%
-float middleFrac = 0.40;   // Middle 40%
-float endFrac = 0.30;      // Last 30%
+float middleFrac = 0.20;   // Middle 40%
+float endFrac = 0.50;      // Last 30%
 
 // Forward run speeds (m/s)
 float startSpeed = 0.6;
 float middleSpeed = 1.0;
-float decelStartSpeed = 1.0;  // Speed at beginning of deceleration
-float stallSpeed = 0.25;      // Speed for final 30 cm
+float decelStartSpeed = 0.8; //0.5 for 12 meters // Speed at beginning of deceleration
+float stallSpeed = 0.35;  //0.35 for 12 meters   // Speed for final 10 cm
 
 // Forward deceleration
-float stallDistance = 0.30;  // Maintain stallSpeed for final 30 cm
+float stallDistance = 0.10;  // Maintain stallSpeed for final 30 cm
 
 // Backward run speed (m/s)
-float backSpeed = 0.2;
+float backSpeed = 0.25;
 
 // Velocity controller gain
 float Kp = 20;
