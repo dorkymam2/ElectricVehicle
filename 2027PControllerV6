@@ -21,19 +21,21 @@ float targetDistance2 = 1.5 - 0.10 - 0.50 + 0.05;
 float startDelay = 1.0;
 
 // Forward run speeds (m/s)
-float startSpeed = 0.6;   // First 30%
-float maxSpeed1 = 1.0;    // Maximum speed for entire forward run
-float endSpeed = 0.3;     // Last 30%
+float startSpeed = 0.6;    // First 30%
+float middleSpeed = 1.0;   // Middle 40%
+float endSpeed = 0.3;      // Last 30%
+float minSpeed1 = 0.2;     // Minimum forward speed
 
-// Backward run speed (m/s)
+// Backward run speeds (m/s)
 float backSpeed = 0.2;
+float minSpeed2 = 0.15;    // Minimum backward speed
 
-// Controller gains
-float Kp = 1.5;           // Position controller: PWM per encoder tick
-float Kv = 20;            // Speed feedback gain
+// Velocity controller gain
+float Kp = 20;
 
 // Motor
 float maxPWM = 400;
+float pwmPerMps = 90;
 
 // Hardware
 float CPR = 211.2 * 0.25;
@@ -52,7 +54,6 @@ long targetTicks;
 int dir = 1;
 
 float PWM = 0;
-float speedPWM = 0;
 
 long lastPos = 0;
 
@@ -107,8 +108,10 @@ void startRun(float distance, int direction) {
   }
 
   lastPos = 0;
-  PWM = 0;
-  speedPWM = 0;
+
+  float minimumSpeed = (dir == 1) ? minSpeed1 : minSpeed2;
+
+  PWM = minimumSpeed * pwmPerMps;
 
   lastLoopMs = millis();
 }
@@ -118,6 +121,8 @@ void startRun(float distance, int direction) {
 // =====================================================
 
 void setup() {
+
+  Serial.begin(9600);
 
   pinMode(ENCB, INPUT);
   pinMode(ENCA, INPUT);
@@ -179,16 +184,31 @@ void loop() {
   long traveled = dir * pos;
   long error = targetTicks - traveled;
 
-  // Immediate stop at or past target
+  // Immediately stop at or past target
   if (error <= 0) {
 
     PWM = 0;
     motor.setM1Speed(0);
 
     if (state == FORWARD) {
+
+      Serial.println("FORWARD RUN");
+      Serial.print("Target ticks: ");
+      Serial.println(targetTicks);
+      Serial.print("Actual ticks: ");
+      Serial.println(traveled);
+
       startRun(targetDistance2, -1);
       state = BACKWARD;
+
     } else {
+
+      Serial.println("BACKWARD RUN");
+      Serial.print("Target ticks: ");
+      Serial.println(targetTicks);
+      Serial.print("Actual ticks: ");
+      Serial.println(traveled);
+
       state = DONE;
     }
 
@@ -211,64 +231,45 @@ void loop() {
   lastPos = pos;
 
   // =====================================================
-  // FORWARD RUN
+  // TARGET SPEED
   // =====================================================
+
+  float targetSpeed;
 
   if (state == FORWARD) {
 
     float progress = (float)traveled / targetTicks;
 
-    // FIRST 30%: FIXED SPEED
     if (progress < 0.30) {
-
-      float speedError = startSpeed - vMeas;
-
-      speedPWM += Kv * speedError;
-      speedPWM = constrain(speedPWM, 0, maxPWM);
-
-      PWM = speedPWM;
+      targetSpeed = startSpeed;
     }
-
-    // MIDDLE 40%: POSITION P CONTROLLER
     else if (progress < 0.70) {
-
-      float pPWM = Kp * error;
-      pPWM = constrain(pPWM, 0, maxPWM);
-
-      // Maximum speed limiter
-      float speedError = maxSpeed1 - vMeas;
-
-      speedPWM += Kv * speedError;
-      speedPWM = constrain(speedPWM, 0, maxPWM);
-
-      PWM = min(pPWM, speedPWM);
+      targetSpeed = middleSpeed;
     }
-
-    // LAST 30%: FIXED SPEED
     else {
-
-      float speedError = endSpeed - vMeas;
-
-      speedPWM += Kv * speedError;
-      speedPWM = constrain(speedPWM, 0, maxPWM);
-
-      PWM = speedPWM;
+      targetSpeed = endSpeed;
     }
+
+    targetSpeed = max(targetSpeed, minSpeed1);
+
+  } else {
+
+    targetSpeed = max(backSpeed, minSpeed2);
   }
 
   // =====================================================
-  // BACKWARD RUN: FIXED SPEED
+  // VELOCITY CONTROLLER
   // =====================================================
 
-  else if (state == BACKWARD) {
+  float speedError = targetSpeed - vMeas;
 
-    float speedError = backSpeed - vMeas;
+  PWM += Kp * speedError;
 
-    speedPWM += Kv * speedError;
-    speedPWM = constrain(speedPWM, 0, maxPWM);
+  // Minimum PWM floor
+  float minimumSpeed = (dir == 1) ? minSpeed1 : minSpeed2;
+  float minimumPWM = minimumSpeed * pwmPerMps;
 
-    PWM = speedPWM;
-  }
+  PWM = constrain(PWM, minimumPWM, maxPWM);
 
   motor.setM1Speed(dir * (int)PWM);
 }
