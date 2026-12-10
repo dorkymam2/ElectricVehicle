@@ -14,21 +14,24 @@ volatile long posi = 0;
 // =====================================================
 
 // Target distances (meters)
-float targetDistance1 = 10 - 0.10 - 0.50 + 0.05;
-float targetDistance2 = 1.75 - 0.10 - 0.50;
+float targetDistance1 = 9.5 - 0.10 - 0.50 + 0.05 + 0.05;
+float targetDistance2 = 1.5 - 0.10 - 0.50 + 0.05;
 
 // Delay after button press (seconds)
 float startDelay = 1.0;
 
 // Forward run speeds (m/s)
 float startSpeed = 0.6;    // First 30%
-float middleSpeed = 1;   // Middle 40%
-float endSpeed = 0.4;      // Last 30%
-float minSpeed1 = 0;     // Minimum forward speed
+float middleSpeed = 1.0;   // Middle 40%
+float stallSpeed = 0.25;   // Final speed
+float minSpeed1 = 0.2;     // Minimum forward speed
+
+// Forward deceleration
+float stallDistance = 0.30; // Maintain stallSpeed for final 30 cm
 
 // Backward run speeds (m/s)
-float backSpeed = 0.25;
-float minSpeed2 = 0.0;    // Minimum backward speed
+float backSpeed = 0.2;
+float minSpeed2 = 0.15;
 
 // Velocity controller gain
 float Kp = 20;
@@ -122,8 +125,6 @@ void startRun(float distance, int direction) {
 
 void setup() {
 
-  Serial.begin(9600);
-
   pinMode(ENCB, INPUT);
   pinMode(ENCA, INPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
@@ -177,7 +178,7 @@ void loop() {
   }
 
   // =====================================================
-  // POSITION ERROR
+  // POSITION CHECK
   // =====================================================
 
   long pos = readPosition();
@@ -191,24 +192,9 @@ void loop() {
     motor.setM1Speed(0);
 
     if (state == FORWARD) {
-
-      Serial.println("FORWARD RUN");
-      Serial.print("Target ticks: ");
-      Serial.println(targetTicks);
-      Serial.print("Actual ticks: ");
-      Serial.println(traveled);
-
       startRun(targetDistance2, -1);
       state = BACKWARD;
-
     } else {
-
-      Serial.println("BACKWARD RUN");
-      Serial.print("Target ticks: ");
-      Serial.println(targetTicks);
-      Serial.print("Actual ticks: ");
-      Serial.println(traveled);
-
       state = DONE;
     }
 
@@ -240,20 +226,52 @@ void loop() {
 
     float progress = (float)traveled / targetTicks;
 
-    if (progress < 0.20) {
+    float distanceTraveled = traveled / ticksPerMeter;
+    float totalDistance = targetTicks / ticksPerMeter;
+
+    // FIRST 30%: FIXED SPEED
+    if (progress < 0.30) {
+
       targetSpeed = startSpeed;
     }
-    else if (progress < 0.50) {
+
+    // MIDDLE 40%: FIXED SPEED
+    else if (progress < 0.70) {
+
       targetSpeed = middleSpeed;
     }
+
+    // LAST 30%: LINEAR DECELERATION
     else {
-      targetSpeed = endSpeed;
+
+      float decelStart = 0.70 * totalDistance;
+      float decelEnd = totalDistance - stallDistance;
+
+      if (distanceTraveled < decelEnd &&
+          decelEnd > decelStart) {
+
+        float decelProgress =
+          (distanceTraveled - decelStart) /
+          (decelEnd - decelStart);
+
+        decelProgress = constrain(decelProgress, 0.0, 1.0);
+
+        targetSpeed =
+          middleSpeed -
+          (middleSpeed - stallSpeed) * decelProgress;
+
+      } else {
+
+        // Final 30 cm: maintain stall speed
+        targetSpeed = stallSpeed;
+      }
     }
 
     targetSpeed = max(targetSpeed, minSpeed1);
 
   } else {
 
+    // BACKWARD RUN: UNCHANGED
     targetSpeed = max(backSpeed, minSpeed2);
   }
 
@@ -269,7 +287,4 @@ void loop() {
   float minimumSpeed = (dir == 1) ? minSpeed1 : minSpeed2;
   float minimumPWM = minimumSpeed * pwmPerMps;
 
-  PWM = constrain(PWM, 70, maxPWM);
-
-  motor.setM1Speed(dir * (int)PWM);
-}
+  PWM = constrain(PWM, minimumPWM, maxPWM);
