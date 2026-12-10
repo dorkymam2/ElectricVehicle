@@ -20,25 +20,29 @@ float targetDistance2 = 1.5 - 0.10 - 0.50 + 0.05;
 // Delay after button press (seconds)
 float startDelay = 1.0;
 
+// Forward run phase fractions (must add up to 1.0)
+float startFrac = 0.30;    // First 30%
+float middleFrac = 0.40;   // Middle 40%
+float endFrac = 0.30;      // Last 30%
+
 // Forward run speeds (m/s)
-float startSpeed = 0.6;    // First 30%
-float middleSpeed = 1.0;   // Middle 40%
-float stallSpeed = 0.25;   // Final speed
-float minSpeed1 = 0.2;     // Minimum forward speed
+float startSpeed = 0.6;
+float middleSpeed = 1.0;
+float decelStartSpeed = 1.0;  // Speed at beginning of deceleration
+float stallSpeed = 0.25;      // Speed for final 30 cm
 
 // Forward deceleration
-float stallDistance = 0.30; // Maintain stallSpeed for final 30 cm
+float stallDistance = 0.30;  // Maintain stallSpeed for final 30 cm
 
-// Backward run speeds (m/s)
+// Backward run speed (m/s)
 float backSpeed = 0.2;
-float minSpeed2 = 0.15;
 
 // Velocity controller gain
 float Kp = 20;
 
 // Motor
 float maxPWM = 400;
-float pwmPerMps = 90;
+float minPWM = 70;
 
 // Hardware
 float CPR = 211.2 * 0.25;
@@ -111,10 +115,7 @@ void startRun(float distance, int direction) {
   }
 
   lastPos = 0;
-
-  float minimumSpeed = (dir == 1) ? minSpeed1 : minSpeed2;
-
-  PWM = minimumSpeed * pwmPerMps;
+  PWM = minPWM;
 
   lastLoopMs = millis();
 }
@@ -140,6 +141,14 @@ void setup() {
   motor.setM1Speed(0);
 
   ticksPerMeter = CPR / circumference;
+
+  // Phase fractions must total 100%
+  if (startFrac < 0 || middleFrac < 0 || endFrac < 0 ||
+      abs(startFrac + middleFrac + endFrac - 1.0) > 0.001) {
+    while (true) {
+      motor.setM1Speed(0);
+    }
+  }
 }
 
 // =====================================================
@@ -229,23 +238,26 @@ void loop() {
     float distanceTraveled = traveled / ticksPerMeter;
     float totalDistance = targetTicks / ticksPerMeter;
 
-    // FIRST 30%: FIXED SPEED
-    if (progress < 0.30) {
+    // FIRST PHASE: FIXED SPEED
+    if (progress < startFrac) {
 
       targetSpeed = startSpeed;
     }
 
-    // MIDDLE 40%: FIXED SPEED
-    else if (progress < 0.70) {
+    // MIDDLE PHASE: FIXED SPEED
+    else if (progress < startFrac + middleFrac) {
 
       targetSpeed = middleSpeed;
     }
 
-    // LAST 30%: LINEAR DECELERATION
+    // FINAL PHASE: LINEAR DECELERATION
     else {
 
-      float decelStart = 0.70 * totalDistance;
-      float decelEnd = totalDistance - stallDistance;
+      float decelStart =
+        (startFrac + middleFrac) * totalDistance;
+
+      float decelEnd =
+        totalDistance - stallDistance;
 
       if (distanceTraveled < decelEnd &&
           decelEnd > decelStart) {
@@ -254,11 +266,12 @@ void loop() {
           (distanceTraveled - decelStart) /
           (decelEnd - decelStart);
 
-        decelProgress = constrain(decelProgress, 0.0, 1.0);
+        decelProgress =
+          constrain(decelProgress, 0.0, 1.0);
 
         targetSpeed =
-          middleSpeed -
-          (middleSpeed - stallSpeed) * decelProgress;
+          decelStartSpeed -
+          (decelStartSpeed - stallSpeed) * decelProgress;
 
       } else {
 
@@ -267,12 +280,10 @@ void loop() {
       }
     }
 
-    targetSpeed = max(targetSpeed, minSpeed1);
-
   } else {
 
-    // BACKWARD RUN: UNCHANGED
-    targetSpeed = max(backSpeed, minSpeed2);
+    // BACKWARD RUN: FIXED SPEED
+    targetSpeed = backSpeed;
   }
 
   // =====================================================
@@ -283,11 +294,8 @@ void loop() {
 
   PWM += Kp * speedError;
 
-  // Minimum PWM floor
-  float minimumSpeed = (dir == 1) ? minSpeed1 : minSpeed2;
-  float minimumPWM = minimumSpeed * pwmPerMps;
-
-  PWM = constrain(PWM, minimumPWM, maxPWM);
+  // Fixed minimum PWM
+  PWM = constrain(PWM, minPWM, maxPWM);
 
   motor.setM1Speed(dir * (int)PWM);
 }
